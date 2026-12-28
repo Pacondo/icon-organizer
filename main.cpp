@@ -8,7 +8,8 @@
 using namespace Gdiplus;
 
 enum { ID_LEFT = 101, ID_RIGHT, ID_TOP, ID_BOTTOM, ID_BOXES = 110, ID_KEEP, ID_GO = 120, ID_BACK, MENU_NEW = 900, MENU_OPEN, MENU_NOW, MENU_START, MENU_EXIT, MENU_GROUP = 1000 };
-enum { TIMER = 1, WM_TRAY = WM_APP + 1 };
+enum { TIMER = 1, WM_TRAY = WM_APP + 1, WM_LEAVE = WM_APP + 2, VERSION = 120 };
+static const wchar_t* VERSION_PROP = L"IconOrganizer.Version";
 
 static const Color INK(255, 236, 233, 226), MUTED(255, 160, 158, 168), PAPER(255, 27, 26, 34), PANEL(255, 36, 35, 45),
                    AMBER(255, 245, 176, 66), LINE(255, 62, 60, 74), BAD(255, 255, 138, 120), GOOD(255, 150, 214, 150);
@@ -47,6 +48,8 @@ struct App {
 
     // keeping icons in place after Organize
     bool keep = true;
+    bool start = true;                                  // also after a restart; can be turned off in the menu near the clock
+    ULONGLONG retryAt = 0, pauseUntil = 0; int retries = 0;
     bool applied = false;                               // Organize was pressed (or the app started with Windows)
     std::map<std::wstring, POINT> target;               // where each icon belongs, in desktop-view coordinates
     std::vector<Box> doneBoxes; std::vector<std::wstring> doneNames;
@@ -87,6 +90,7 @@ static void saveSettings() {
     for (auto& c : A.chosen) if (!c.first.empty()) o.push_back({ L"mine", c.second, c.first });
     o.push_back({ L"boxes", A.boxes ? L"1" : L"0" });
     o.push_back({ L"keep", A.keep ? L"1" : L"0" });
+    o.push_back({ L"start", A.start ? L"1" : L"0" });
     o.push_back({ L"where", std::to_wstring(A.preset), std::to_wstring(A.area.x), std::to_wstring(A.area.y), std::to_wstring(A.area.w), std::to_wstring(A.area.h) });
     for (auto& s : A.shelves) { o.push_back({ L"row" }); for (auto& g : s) o.back().push_back(g); }
     writeLines(dataDir() + L"\\settings.txt", o);
@@ -100,6 +104,7 @@ static void loadSettings() {
         else if (l[0] == L"icon" && l.size() > 2 && l[1] != L"Other") A.chosen[l[2]] = l[1];   // from version 1.0
         else if (l[0] == L"row" && l.size() > 1) A.shelves.push_back(std::vector<std::wstring>(l.begin() + 1, l.end()));
         else if (l[0] == L"keep" && l.size() > 1) A.keep = l[1] == L"1";
+        else if (l[0] == L"start" && l.size() > 1) A.start = l[1] == L"1";
         else if (l[0] == L"boxes" && l.size() > 1) A.boxes = l[1] == L"1";
         else if (l[0] == L"where" && l.size() > 5) {
             A.preset = _wtoi(l[1].c_str());
@@ -279,6 +284,8 @@ static size_t moveAndCheck(const std::vector<std::pair<const Icon*, POINT>>& mov
     return todo.size();
 }
 
+static void setStart(bool on);
+
 static std::vector<std::pair<const Icon*, POINT>> movesToTargets() {
     std::vector<std::pair<const Icon*, POINT>> v;
     for (auto& i : A.icons) { auto t = A.target.find(i.path); if (t != A.target.end()) v.push_back({ &i, t->second }); }
@@ -323,7 +330,8 @@ static bool organize(bool quiet) {
     A.desk.save();
     for (auto& i : A.icons) A.desk.position(i, i.pos);
     A.doneMonitor = A.desk.monitor; A.doneWork = A.desk.work;
-    A.applied = true; A.changeSeen = 0; A.lastMoved = 0;
+    A.applied = true; A.changeSeen = 0; A.lastMoved = 0; A.retryAt = 0;
+    setStart(A.keep && A.start);
     A.watchUntil = GetTickCount64() + 15000; A.nextLook = GetTickCount64() + 300;   // Windows sometimes reacts late
     note((quiet ? L"tidied by itself: " : L"organize: ") + std::to_wstring(moves.size()) + L" icons, " + std::to_wstring(missed) + L" missed, wallpaper " +
          (wallChanged ? (wallOk ? L"changed" : L"FAILED") : L"same") + L", flags " + std::to_wstring(A.desk.flags()) + L", cell " + std::to_wstring(A.desk.cellW) + L"x" + std::to_wstring(A.desk.cellH) +
@@ -336,7 +344,8 @@ static bool organize(bool quiet) {
 
 static void putBack() {
     if (!A.before.exists) return;
-    A.applied = false; A.target.clear(); A.drawn.clear();
+    A.applied = false; A.retryAt = 0; A.target.clear(); A.drawn.clear();
+    setStart(false);
     note(L"put back");
     readIcons();
     A.desk.setFlags(FWF_AUTOARRANGE | FWF_SNAPTOGRID, 0);
@@ -380,8 +389,8 @@ static void handleMoved(const std::vector<int>& off) {
         A.fixes.push_back(now);
         while (!A.fixes.empty() && now - A.fixes.front() > 60000) A.fixes.erase(A.fixes.begin());
         if (A.fixes.size() > 6) {                       // something else keeps moving them: do not fight forever
-            A.applied = false; A.fixes.clear(); note(L"gave up: something else keeps moving the icons");
-            say(L"Another app keeps moving your icons. Close it, then press Organize again.", BAD); return;
+            A.pauseUntil = now + 60000; A.fixes.clear(); note(L"paused for a minute: something else keeps moving the icons");
+            say(L"Another app keeps moving your icons. Trying again in a minute.", BAD); return;
         }
     }
     if (!dragged.empty() && box >= 0) {
@@ -448,6 +457,14 @@ static void tick() {
     bool down = (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
     if (A.wasDown && !down) { GetCursorPos(&A.dropAt); A.dropTime = now; A.nextLook = std::min(A.nextLook, now + 400); }
     A.wasDown = down;
+    if (A.retryAt && now >= A.retryAt && !A.busy && !down) {                      // the desktop was not ready yet
+        A.retryAt = 0; A.busy = true;
+        if (!A.desk.connect()) note(L"desktop not ready"); else { A.ready = true; organize(true); }
+        A.busy = false;
+        if (!A.applied && ++A.retries < 60) A.retryAt = GetTickCount64() + 3000;
+        return;
+    }
+    if (now < A.pauseUntil) return;
     if (!A.applied || A.busy || down || A.drag >= 0 || A.edge || (!A.keep && now > A.watchUntil) || now < A.nextLook) return;
     A.nextLook = now + (now - A.dropTime < 5000 || now < A.watchUntil ? 300 : 1200);
     A.busy = true;
@@ -464,9 +481,11 @@ static void tick() {
 static const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static bool startsWithWindows() { return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"IconOrganizer", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS; }
 static void setStart(bool on) {
-    if (!on) { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"IconOrganizer"); return; }
-    wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
-    std::wstring v = L"\"" + std::wstring(p) + L"\" /tray";
+    if (!on) { if (startsWithWindows()) RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"IconOrganizer"); return; }
+    wchar_t p[MAX_PATH], now[MAX_PATH + 20] = L""; GetModuleFileNameW(nullptr, p, MAX_PATH);
+    std::wstring v = L"\"" + std::wstring(p) + L"\" /tray";                      // follows the file if it was moved
+    DWORD cb = sizeof now;
+    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"IconOrganizer", RRF_RT_REG_SZ, nullptr, now, &cb) == ERROR_SUCCESS && v == now) return;
     RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"IconOrganizer", REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
 }
 static void tray(bool on, const wchar_t* balloon = nullptr) {
@@ -488,8 +507,8 @@ static void trayMenu() {
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, A.wnd, nullptr); DestroyMenu(m);
     if (c == MENU_OPEN) openWindow();
     else if (c == MENU_NOW) SendMessageW(A.wnd, WM_COMMAND, ID_GO, 0);
-    else if (c == MENU_START) setStart(!startsWithWindows());
-    else if (c == MENU_EXIT) DestroyWindow(A.wnd);
+    else if (c == MENU_START) { A.start = !startsWithWindows(); setStart(A.start); saveSettings(); }
+    else if (c == MENU_EXIT) { note(L"closed from the menu near the clock"); DestroyWindow(A.wnd); }
 }
 
 // ------------------------------------------------------------ name box
@@ -643,7 +662,7 @@ static void paint(HDC out) {
         text(g, L"Or drag the dashed frame.", RectF(x, (REAL)S(216), w, (REAL)S(22)), 13, MUTED);
         text(g, boxesPossible() ? L"Uses a copy of your wallpaper. The original is kept."
                                 : L"Not available with a slideshow, Spotlight or this picture type.", RectF(x, (REAL)S(280), w, (REAL)S(42)), 13, MUTED);
-        text(g, L"Drag an icon to another box on your desktop and it stays tidy. Keeps running near the clock when you close this window.", RectF(x, (REAL)S(360), w, (REAL)S(76)), 13, MUTED);
+        text(g, L"Puts them back if Windows moves them, also after a restart. Runs near the clock, even when this window is closed.", RectF(x, (REAL)S(360), w, (REAL)S(76)), 13, MUTED);
         std::wstring st = !A.ready ? L"Restart Windows Explorer, then open this app again."
                         : !A.pack.fits ? L"The frame is too small for all icons. Make it bigger." : A.status;
         text(g, st, RectF(x, (REAL)rc.bottom - S(172), w, (REAL)S(62)), 13, A.ready && A.pack.fits ? A.statusColor : BAD);
@@ -742,10 +761,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int id = LOWORD(w);
         if (id >= ID_LEFT && id <= ID_BOTTOM) { A.preset = id; A.shelves.clear(); arrange(); saveSettings(); A.status.clear(); InvalidateRect(h, nullptr, FALSE); for (auto b : A.btn) InvalidateRect(b, nullptr, FALSE); }
         else if (id == ID_BOXES) { A.boxes = !A.boxes; saveSettings(); InvalidateRect(h, nullptr, FALSE); InvalidateRect(A.btn[4], nullptr, FALSE); }
-        else if (id == ID_KEEP) { A.keep = !A.keep; if (!A.keep) setStart(false); saveSettings(); InvalidateRect(A.btn[7], nullptr, FALSE); }
+        else if (id == ID_KEEP) { A.keep = !A.keep; setStart(A.keep && A.start && A.before.exists); saveSettings(); note(A.keep ? L"keep on" : L"keep off"); InvalidateRect(A.btn[7], nullptr, FALSE); }
         else if ((id == ID_GO || id == ID_BACK) && !A.busy) {
             A.busy = true; HCURSOR c = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-            if (id == ID_GO) { A.fixes.clear(); organize(false); } else putBack();
+            if (id == ID_GO) { A.fixes.clear(); A.pauseUntil = 0; organize(false); } else putBack();
             A.busy = false; arrange(); SetCursor(c); InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
@@ -816,10 +835,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CLOSE:                                      // keep working in the background when asked to
         if (A.keep && A.applied) {
             tray(true, A.told ? nullptr : L"It keeps your icons in place. To stop it, right-click its icon near the clock and choose Exit."); A.told = true;
-            ShowWindow(h, SW_HIDE); return 0;
+            note(L"window closed, still running near the clock"); ShowWindow(h, SW_HIDE); return 0;
         }
+        note(L"closed");
         break;
-    case WM_DESTROY: KillTimer(h, TIMER); tray(false); PostQuitMessage(0); return 0;
+    case WM_LEAVE: note(L"closed: a newer version was opened"); DestroyWindow(h); return 0;
+    case WM_ENDSESSION: if (w) note(L"Windows is shutting down"); return 0;
+    case WM_POWERBROADCAST: if (w == PBT_APMRESUMEAUTOMATIC) { note(L"woke up from sleep"); A.nextLook = GetTickCount64() + 2000; } return TRUE;
+    case WM_DESTROY: RemovePropW(h, VERSION_PROP); KillTimer(h, TIMER); tray(false); PostQuitMessage(0); return 0;
     }
     if (m == A.taskbarMsg && m && A.trayShown) { A.trayShown = false; tray(true); return 0; }   // Explorer came back
     return DefWindowProcW(h, m, w, l);
@@ -827,17 +850,27 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     bool background = wcsstr(args, L"/tray") != nullptr;             // started with Windows
-    CreateMutexW(nullptr, FALSE, L"IconOrganizer.One");
+    HANDLE one = CreateMutexW(nullptr, FALSE, L"IconOrganizer.One");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND o = background ? nullptr : FindWindowW(L"IconOrganizer", nullptr);
-        if (o) { ShowWindow(o, IsIconic(o) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(o); }
-        return 0;
+        HWND o = FindWindowW(L"IconOrganizer", nullptr);
+        if (o && (INT_PTR)GetPropW(o, VERSION_PROP) < VERSION) {        // an older version is running: take over
+            DWORD_PTR r;
+            SendMessageTimeoutW(o, GetPropW(o, VERSION_PROP) ? (UINT)WM_LEAVE : (UINT)WM_DESTROY, 0, 0, SMTO_ABORTIFHUNG, 3000, &r);
+            for (int i = 0; i < 50; i++) {              // wait until it is gone
+                CloseHandle(one); Sleep(100); SetLastError(0);
+                one = CreateMutexW(nullptr, FALSE, L"IconOrganizer.One");
+                if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+            }
+        } else {
+            if (o && !background) { ShowWindow(o, IsIconic(o) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(o); }
+            return 0;
+        }
     }
     if (FAILED(OleInitialize(nullptr))) return 1;
     GdiplusStartupInput gi; ULONG_PTR tok; GdiplusStartup(&tok, &gi, nullptr);
 
     A.ready = A.desk.connect();
-    for (int i = 0; background && !A.ready && i < 60; i++) { Sleep(1000); A.ready = A.desk.connect(); }
+    for (int i = 0; background && !A.ready && i < 120; i++) { Sleep(1000); A.ready = A.desk.connect(); }
     if (!A.ready) readMonitor(A.desk.monitor, A.desk.work, A.desk.dpi);
     A.dpi = A.desk.dpi;
     A.before.load(); loadSettings();
@@ -860,10 +893,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
     A.status = A.before.exists ? L"Press Organize to tidy your desktop again." : L"Only icon positions change. Your files stay where they are.";
     place();
     A.taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
-    note(L"started 1.1" + std::wstring(background ? L" with Windows" : L"") + L", " + std::to_wstring(A.icons.size()) + L" icons");
-    if (background && A.ready && A.keep && A.before.exists) { A.told = true; tray(true); Sleep(1500); A.busy = true; organize(true); A.busy = false; }
-    else if (background) return 0;                      // nothing to keep in place
-    else { ShowWindow(A.wnd, show); UpdateWindow(A.wnd); }
+    SetPropW(A.wnd, VERSION_PROP, (HANDLE)(INT_PTR)VERSION);
+    note(L"started 1.2" + std::wstring(background ? L" with Windows" : L"") + L", " + std::to_wstring(A.icons.size()) + L" icons");
+    bool again = A.keep && A.before.exists;             // the desktop was organized before: put it right by itself
+    if (background && !again) return 0;
+    if (background) { A.told = true; tray(true); } else { ShowWindow(A.wnd, show); UpdateWindow(A.wnd); }
+    if (again) { A.retryAt = GetTickCount64() + (background ? 1500 : 300); say(L"Icons are kept in place.", MUTED); }
     SetTimer(A.wnd, TIMER, 80, nullptr);
 
     MSG msg;

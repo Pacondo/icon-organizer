@@ -11,8 +11,8 @@ BEGIN
   PUSHBUTTON "Cancel", IDCANCEL, 130, 38, 50, 15
 END
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -20,7 +20,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Icon Organizer"
       VALUE "ProductName", "Icon Organizer"
-      VALUE "FileVersion", "1.1"
+      VALUE "FileVersion", "1.2"
       VALUE "OriginalFilename", "IconOrganizer.exe"
     END
   END

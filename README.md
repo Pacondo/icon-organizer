@@ -10,7 +10,7 @@ A small Windows app that sorts your desktop icons into labelled boxes and keeps 
 - Shows a preview before anything changes.
 - Places the boxes on the left, right, top or bottom, or inside a frame you draw.
 - Draws the boxes on a copy of your wallpaper. You can turn this off.
-- Keeps icons in place. If Windows scrambles them, the app puts them back.
+- Keeps icons in place. If Windows scrambles them, the app puts them back, also after a restart.
 - Lets you drag an icon to another box on the desktop itself. It joins that group.
 - Sorts new icons into the right box by itself.
 - Restores your old icon positions and wallpaper with one button.
@@ -23,7 +23,7 @@ It does not move, rename or delete your files. It changes only icon positions, t
 2. Check the preview. Drag an icon to another box if it is in the wrong group.
 3. Click **Organize my desktop**.
 4. Press **Win + D** to see your desktop.
-5. Close the window. The app keeps running near the clock. Right-click its icon there to exit, or to start it with Windows.
+5. Close the window. The app keeps running near the clock and starts with Windows. Right-click its icon there to exit, or to turn off "Start with Windows".
 
 Right-click an icon to make a new group. Double-click a box title to rename it.
 
